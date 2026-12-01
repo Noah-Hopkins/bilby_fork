@@ -1302,6 +1302,156 @@ class TestEquationOfStateConversions(unittest.TestCase):
         self.assertTrue(np.isnan(out['mass_1'][1]))
         self.assertEqual(out['lambda_1'][1], 0.0)
 
+    # The spectral decomposition on the central-pressure path. The reference EOS is the injection of eos_two_step's
+    # spectral_single_branch template: the spectral EOS whose stars match the polytrope template's (one stable
+    # branch, causal, M_max 2.18 Msun; Gamma runs from 2.3 to 3.1 over the table), with the stars of that
+    # injection at 10^33.9995 and 10^33.8988 Pa: 1.4446 and 1.3145 Msun, Lambda 420.9 and 756.8.
+    central_pressure_spectral = (1.00835, 0.09777, -0.02274, 0.00114)
+    central_pressure_spectral_stars = (33.999491029553326, 33.89875658545922)
+
+    def test_spectral_adiabatic_index_check_matches_lalsim(self):
+        """
+        With its default range spectral_adiabatic_index_check is lalsimulation's SimNeutronStarEOS4ParamSDGammaCheck
+        on 2000 draws (uniform in the node coordinates over ln 0.5 to ln 5, where both outcomes are common); a
+        wider range admits more.
+        """
+        rng = np.random.default_rng(3)
+        ln_gamma = rng.uniform(np.log(0.5), np.log(5.0), size=(2000, 4))
+        mine, lal, wide = [], [], []
+        for nodes in ln_gamma:
+            gammas = conversion.spectral_nodes_to_spectral(*nodes)
+            mine.append(conversion.spectral_adiabatic_index_check(*gammas))
+            lal.append(conversion.lalsim_SimNeutronStarEOS4ParamSDGammaCheck(*gammas) == 0)
+            wide.append(conversion.spectral_adiabatic_index_check(*gammas, gamma_maximum=10.0))
+        self.assertEqual(mine, lal)
+        self.assertTrue(0.3 < np.mean(mine) < 0.7)
+        self.assertTrue(all(w or not m for w, m in zip(wide, mine)))
+        self.assertGreater(np.mean(wide), np.mean(mine))
+
+    def test_spectral_nodes_round_trip(self):
+        """The node coordinates are ln Gamma at the four node pressures and the two maps invert each other."""
+        gammas = self.central_pressure_spectral
+        nodes = conversion.spectral_to_spectral_nodes(*gammas)
+        expected = np.log(conversion.spectral_adiabatic_index(*gammas, conversion.SPECTRAL_NODES_X))
+        self.assertTrue(np.allclose(nodes, expected, rtol=0, atol=1e-12))
+        self.assertTrue(np.allclose(conversion.spectral_nodes_to_spectral(*nodes), gammas, rtol=0, atol=1e-10))
+        self.assertTrue(np.allclose(conversion.SPECTRAL_NODES_X, [0, 4.1027, 8.2054, 12.3081], atol=1e-4))
+
+    def test_spectral_params_to_family_rejections(self):
+        """
+        An adiabatic index outside the range gives no family and a NaN rejection from the one-call function:
+        a constant Gamma of 7 fails lalsimulation's 4.5 and passes a maximum of 10, Gamma 11 fails both, Gamma
+        0.5 fails the minimum; an acausal EOS is rejected unless the causality check is skipped.
+        """
+        stiff = (np.log(7.0), 0.0, 0.0, 0.0)
+        self.assertNotEqual(conversion.lalsim_SimNeutronStarEOS4ParamSDGammaCheck(*stiff), 0)
+        self.assertIsNone(conversion.spectral_params_to_family(*stiff))
+        self.assertFalse(conversion.spectral_central_pressures_to_masses_and_lambdas(*stiff, 34.0, 33.8)[4])
+        family = conversion.spectral_params_to_family(*stiff, gamma_maximum=10.0, causality_check=False)
+        self.assertIsNotNone(family)
+        eos = conversion.lalsim_SimNeutronStarEOS4ParameterSpectralDecomposition(*stiff)
+        causal = conversion.eos_is_causal_at_maximum_mass_star(eos, family)
+        self.assertEqual(conversion.spectral_params_to_family(*stiff, gamma_maximum=10.0) is not None, causal)
+        for bad in [(np.log(11.0), 0.0, 0.0, 0.0), (np.log(0.5), 0.0, 0.0, 0.0)]:
+            self.assertIsNone(conversion.spectral_params_to_family(*bad, gamma_maximum=10.0))
+            mass_1, mass_2, lambda_1, lambda_2, eos_check = \
+                conversion.spectral_central_pressures_to_masses_and_lambdas(*bad, 34.0, 33.8, 0.6, 10.0)
+            self.assertFalse(eos_check)
+            self.assertTrue(np.isnan(mass_1) and np.isnan(mass_2))
+            self.assertEqual((lambda_1, lambda_2), (0.0, 0.0))
+
+    def test_spectral_family_and_star_halves_reproduce_the_central_pressure_conversion(self):
+        """
+        spectral_params_to_family followed by masses_and_lambdas_from_central_pressures gives the same stars as
+        the one-call function, and the rejections are reported the same way.
+        """
+        family = conversion.spectral_params_to_family(*self.central_pressure_spectral)
+        self.assertIsNotNone(family)
+        for log10_p1, log10_p2 in [self.central_pressure_spectral_stars, (33.9, 33.2), (36.5, 33.5)]:
+            expected = conversion.spectral_central_pressures_to_masses_and_lambdas(
+                *self.central_pressure_spectral, log10_p1, log10_p2)
+            got = conversion.masses_and_lambdas_from_central_pressures(log10_p1, log10_p2, family)
+            self.assertEqual(expected[4], got[4])
+            if got[4]:
+                for e, g in zip(expected[:4], got[:4]):
+                    self.assertEqual(e, g)
+            else:
+                self.assertTrue(np.isnan(got[0]) and np.isnan(got[1]))
+                self.assertEqual(got[2:4], (0.0, 0.0))
+        self.assertFalse(conversion.spectral_central_pressures_to_masses_and_lambdas(
+            *self.central_pressure_spectral, 36.5, 33.5)[4])
+
+    def test_spectral_injection(self):
+        """The injection comes out as eos_two_step builds it: one stable branch, the stars of 1.4446 and 1.3145 Msun
+        with Lambda 420.9 and 756.8."""
+        family = conversion.spectral_params_to_family(*self.central_pressure_spectral)
+        self.assertEqual(conversion.lalsim_SimNeutronStarFamNumberOfBranches(family), 1)
+        mass_1, mass_2, lambda_1, lambda_2, eos_check = \
+            conversion.spectral_central_pressures_to_masses_and_lambdas(
+                *self.central_pressure_spectral, *self.central_pressure_spectral_stars)
+        self.assertTrue(eos_check)
+        self.assertAlmostEqual(mass_1, 1.4446, delta=1e-3)
+        self.assertAlmostEqual(mass_2, 1.3145, delta=1e-3)
+        self.assertAlmostEqual(lambda_1 / 420.9, 1.0, delta=1e-2)
+        self.assertAlmostEqual(lambda_2 / 756.8, 1.0, delta=1e-2)
+
+    def test_convert_to_lal_binary_neutron_star_parameters_spectral_central_pressures(self):
+        '''
+        The full conversion keyed on ns_central_pressure_scale with the spectral EOS in each of its coordinate
+        sets (model space, the node coordinates, the PCA coordinates) and the optional adiabatic-index range:
+        scalar input returns the injected stars; array input handles accepted and rejected samples together;
+        the range keys are honoured (Gamma = 7 rejected by default, accepted with a maximum of 10).
+        '''
+        base = dict(luminosity_distance=57.63, a_1=0.0, a_2=0.0, tilt_1=0.0, tilt_2=0.0, phi_12=0.0, phi_jl=0.0,
+                    theta_jn=0.4, phase=0.0, ra=1.0, dec=0.3, geocent_time=0.0, psi=0.0)
+        gammas = self.central_pressure_spectral
+        ratio, scale = conversion.central_pressure_reparameterization_inverse(*self.central_pressure_spectral_stars)
+        # the PCA coordinates of the injection: spectral_pca_to_spectral is affine, so invert it from its values
+        # at the origin and the unit vectors
+        offset = np.asarray(conversion.spectral_pca_to_spectral(0.0, 0.0, 0.0, 0.0))
+        matrix = np.column_stack([np.asarray(conversion.spectral_pca_to_spectral(*row)) - offset
+                                  for row in np.eye(4)])
+        pca = np.linalg.solve(matrix, np.asarray(gammas) - offset)
+        coordinates = {
+            'eos_spectral_gamma_{}': gammas,
+            'eos_spectral_ln_gamma_{}': conversion.spectral_to_spectral_nodes(*gammas),
+            'eos_spectral_pca_gamma_{}': pca,
+        }
+        for pattern, values in coordinates.items():
+            sample = dict(base, ns_central_pressure_scale=scale, ns_central_pressure_ratio=ratio,
+                          **{pattern.format(i): float(v) for i, v in enumerate(values)})
+            out, added_keys = conversion.convert_to_lal_binary_neutron_star_parameters(sample)
+            for key in ['mass_1', 'mass_2', 'mass_1_source', 'mass_2_source', 'lambda_1', 'lambda_2', 'redshift']:
+                self.assertIn(key, added_keys)
+            self.assertTrue(out['eos_check'])
+            self.assertAlmostEqual(out['mass_1_source'], 1.4446, delta=1e-3)
+            self.assertAlmostEqual(out['mass_2_source'], 1.3145, delta=1e-3)
+            self.assertAlmostEqual(out['lambda_1'] / 420.9, 1.0, delta=1e-2)
+            self.assertAlmostEqual(out['mass_1'] / out['mass_1_source'], 1 + out['redshift'])
+            n = 3
+            arrays = {key: np.full(n, value) for key, value in sample.items()}
+            arrays['ns_central_pressure_scale'] = np.array([scale, 3.2, 1.0])
+            arrays['ns_central_pressure_ratio'] = np.array([ratio, 0.9, 0.9])
+            out, _ = conversion.convert_to_lal_binary_neutron_star_parameters(arrays)
+            self.assertEqual(list(out['eos_check']), [True, False, True])
+            self.assertAlmostEqual(out['mass_1_source'][0], 1.4446, delta=1e-3)
+            self.assertTrue(np.isnan(out['mass_1'][1]))
+            self.assertEqual(out['lambda_1'][1], 0.0)
+            self.assertTrue(out['mass_1'][2] >= out['mass_2'][2])
+        # the adiabatic-index range keys
+        stiff = dict(base, ns_central_pressure_scale=1.0, ns_central_pressure_ratio=0.9,
+                     eos_spectral_gamma_0=np.log(7.0), eos_spectral_gamma_1=0.0, eos_spectral_gamma_2=0.0,
+                     eos_spectral_gamma_3=0.0)
+        self.assertFalse(conversion.convert_to_lal_binary_neutron_star_parameters(stiff)[0]['eos_check'])
+        stiff_gammas = [stiff['eos_spectral_gamma_{}'.format(i)] for i in range(4)]
+        family = conversion.spectral_params_to_family(*stiff_gammas, gamma_maximum=10.0)
+        out, _ = conversion.convert_to_lal_binary_neutron_star_parameters(
+            dict(stiff, eos_spectral_gamma_minimum=0.6, eos_spectral_gamma_maximum=10.0))
+        log10_pc1, log10_pc2 = conversion.central_pressure_reparameterization_conversion(0.9, 1.0)
+        expected = family is not None and \
+            conversion.masses_and_lambdas_from_central_pressures(log10_pc1, log10_pc2, family)[4]
+        self.assertEqual(out['eos_check'], expected)
+
 
 if __name__ == "__main__":
     unittest.main()

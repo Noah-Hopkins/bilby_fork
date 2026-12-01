@@ -329,7 +329,8 @@ def convert_to_lal_binary_neutron_star_parameters(parameters):
     if not any([key in converted_parameters for key in
                 ['lambda_1', 'lambda_2',
                  'lambda_tilde', 'delta_lambda_tilde', 'lambda_symmetric',
-                 'eos_polytrope_gamma_0', 'eos_hybrid_gamma_0', 'eos_spectral_pca_gamma_0', 'eos_v1']]):
+                 'eos_polytrope_gamma_0', 'eos_hybrid_gamma_0', 'eos_spectral_pca_gamma_0',
+                 'eos_spectral_gamma_0', 'eos_spectral_ln_gamma_0', 'eos_v1']]):
         converted_parameters['lambda_1'] = 0
         converted_parameters['lambda_2'] = 0
         added_keys = added_keys + ['lambda_1', 'lambda_2']
@@ -356,6 +357,33 @@ def convert_to_lal_binary_neutron_star_parameters(parameters):
             converted_parameters['lambda_1']\
             * converted_parameters['mass_1']**5\
             / converted_parameters['mass_2']**5
+    elif 'ns_central_pressure_scale' in converted_parameters.keys() and \
+            any(key in converted_parameters for key in SPECTRAL_COORDINATES):
+        # the spectral decomposition on the central-pressure path, in any of its coordinate sets
+        # (spectral_parameters_to_gammas), with the optional adiabatic-index range keys
+        first = next(key for key in SPECTRAL_COORDINATES if key in converted_parameters)
+        eos_keys = list(SPECTRAL_COORDINATES[first][0]) + \
+            [key for key in SPECTRAL_GAMMA_BOUND_KEYS if key in converted_parameters] + \
+            ['ns_central_pressure_ratio', 'ns_central_pressure_scale', 'luminosity_distance']
+        float_eos_params = {}
+        max_len = 1
+        for key in eos_keys:
+            try:
+                if (len(converted_parameters[key]) > max_len):
+                    max_len = len(converted_parameters[key])
+            except TypeError:
+                float_eos_params[key] = converted_parameters[key]
+        if len(float_eos_params) == len(eos_keys):  # case where all params are floats (single sample)
+            converted_parameters.update(spectral_central_pressure_sample(converted_parameters))
+        else:  # case where some or none are floats (batch of samples)
+            for key in float_eos_params.keys():
+                converted_parameters[key] = np.ones(max_len) * converted_parameters[key]
+            stars = [spectral_central_pressure_sample({key: converted_parameters[key][i] for key in eos_keys})
+                     for i in range(max_len)]
+            for key in stars[0]:
+                converted_parameters[key] = np.array([star[key] for star in stars])
+            for key in float_eos_params.keys():
+                converted_parameters[key] = float_eos_params[key]
     elif 'eos_spectral_pca_gamma_0' in converted_parameters.keys():  # FIXME: This is a clunky way to do this
         converted_parameters = generate_source_frame_parameters(converted_parameters)
         float_eos_params = {}
@@ -886,6 +914,183 @@ def spectral_pca_to_spectral(gamma_pca_0, gamma_pca_1, gamma_pca_2, gamma_pca_3)
     return converted_gamma_parameters
 
 
+# The spectral decomposition's table in lalsimulation runs from p_0 = 4.43784199e-13 (geometric units,
+# 10^31.73 Pa, the top of the SLy crust) to p_0 exp(SPECTRAL_X_MAX) in x = ln(p / p_0), and its
+# SimNeutronStarEOS4ParamSDGammaCheck tests the adiabatic index on the 500-point grid x_i = i dx against the
+# fixed range [0.6, 4.5] (LALSimNeutronStarEOSSpectralDecomposition.c). spectral_adiabatic_index_check is that
+# test with the range as arguments.
+SPECTRAL_X_MAX = 12.3081
+SPECTRAL_CHECK_X = (SPECTRAL_X_MAX / 500) * np.arange(500)
+SPECTRAL_GAMMA_MINIMUM = 0.6
+SPECTRAL_GAMMA_MAXIMUM = 4.5
+# The node coordinates of the spectral decomposition: ln Gamma at four pressures equally spaced in x between the
+# crust and the top of the table (log10 p = 31.73, 33.51, 35.29, 37.08 Pa). The gammas are the cubic through
+# the nodes, a fixed linear map: ln Gamma(nodes) = SPECTRAL_NODE_MATRIX @ gamma. Uniform priors on the node
+# coordinates over [ln gamma_minimum, ln gamma_maximum] are uniform on the gammas over every cubic that meets
+# the adiabatic-index range at the nodes, so the prior is set by that range alone.
+SPECTRAL_NODES_X = np.linspace(0.0, SPECTRAL_X_MAX, 4)
+SPECTRAL_NODE_MATRIX = np.vander(SPECTRAL_NODES_X, 4, increasing=True)
+# the coordinate sets the central-pressure path accepts, first key to the map onto the gammas
+SPECTRAL_COORDINATES = {
+    'eos_spectral_gamma_0': (['eos_spectral_gamma_{}'.format(i) for i in range(4)], None),
+    'eos_spectral_ln_gamma_0': (['eos_spectral_ln_gamma_{}'.format(i) for i in range(4)], 'spectral_nodes_to_spectral'),
+    'eos_spectral_pca_gamma_0': (['eos_spectral_pca_gamma_{}'.format(i) for i in range(4)], 'spectral_pca_to_spectral'),
+}
+SPECTRAL_GAMMA_BOUND_KEYS = ['eos_spectral_gamma_minimum', 'eos_spectral_gamma_maximum']
+
+
+def spectral_adiabatic_index(gamma_0, gamma_1, gamma_2, gamma_3, x):
+    """
+    The adiabatic index Gamma(x) = exp(gamma_0 + gamma_1 x + gamma_2 x^2 + gamma_3 x^3) of the spectral
+    decomposition at x = ln(p / p_0).
+
+    Parameters
+    ----------
+    gamma_0, gamma_1, gamma_2, gamma_3: float
+        Spectral decomposition parameters (model space).
+    x: float or array_like
+        ln(p / p_0), 0 at the top of the crust and SPECTRAL_X_MAX at the top of the table.
+
+    Returns
+    -------
+    float or array
+    """
+    return np.exp(np.polyval([gamma_3, gamma_2, gamma_1, gamma_0], x))
+
+
+def spectral_adiabatic_index_check(gamma_0, gamma_1, gamma_2, gamma_3,
+                                   gamma_minimum=SPECTRAL_GAMMA_MINIMUM, gamma_maximum=SPECTRAL_GAMMA_MAXIMUM):
+    """
+    lalsimulation's admissibility test of a spectral EOS with an adjustable range: the adiabatic index must
+    stay within [gamma_minimum, gamma_maximum] on the 500-point grid of SimNeutronStarEOS4ParamSDGammaCheck,
+    whose own range is fixed at [0.6, 4.5] (the defaults here, with which the two tests agree).
+
+    Parameters
+    ----------
+    gamma_0, gamma_1, gamma_2, gamma_3: float
+        Spectral decomposition parameters (model space).
+    gamma_minimum, gamma_maximum: float
+        Admissible range of the adiabatic index.
+
+    Returns
+    -------
+    bool
+    """
+    gamma = spectral_adiabatic_index(gamma_0, gamma_1, gamma_2, gamma_3, SPECTRAL_CHECK_X)
+    return bool(np.all(gamma >= gamma_minimum) and np.all(gamma <= gamma_maximum))
+
+
+def spectral_nodes_to_spectral(ln_gamma_0, ln_gamma_1, ln_gamma_2, ln_gamma_3):
+    """
+    The spectral decomposition parameters of the cubic ln Gamma(x) through the four nodes: the inverse of
+    spectral_to_spectral_nodes.
+
+    Parameters
+    ----------
+    ln_gamma_0, ln_gamma_1, ln_gamma_2, ln_gamma_3: float
+        ln of the adiabatic index at the nodes SPECTRAL_NODES_X (log10 p = 31.73, 33.51, 35.29, 37.08 Pa).
+
+    Returns
+    -------
+    gamma_0, gamma_1, gamma_2, gamma_3: array
+        Spectral decomposition parameters (model space).
+    """
+    return np.linalg.solve(SPECTRAL_NODE_MATRIX, np.asarray([ln_gamma_0, ln_gamma_1, ln_gamma_2, ln_gamma_3],
+                                                            dtype=float))
+
+
+def spectral_to_spectral_nodes(gamma_0, gamma_1, gamma_2, gamma_3):
+    """
+    The node coordinates of a spectral EOS, ln Gamma at the four nodes SPECTRAL_NODES_X: the inverse of
+    spectral_nodes_to_spectral.
+
+    Parameters
+    ----------
+    gamma_0, gamma_1, gamma_2, gamma_3: float
+        Spectral decomposition parameters (model space).
+
+    Returns
+    -------
+    ln_gamma_0, ln_gamma_1, ln_gamma_2, ln_gamma_3: array
+    """
+    return SPECTRAL_NODE_MATRIX @ np.asarray([gamma_0, gamma_1, gamma_2, gamma_3], dtype=float)
+
+
+def spectral_parameters_to_gammas(parameters):
+    """
+    The four spectral decomposition parameters (model space) of a sample in any of the coordinate sets the
+    central-pressure path accepts: eos_spectral_gamma_0..3 (model space), eos_spectral_ln_gamma_0..3 (the node
+    coordinates, spectral_nodes_to_spectral) or eos_spectral_pca_gamma_0..3 (the PCA coordinates,
+    spectral_pca_to_spectral).
+
+    Parameters
+    ----------
+    parameters: dict
+        A single sample (scalar values).
+
+    Returns
+    -------
+    gamma_0, gamma_1, gamma_2, gamma_3: float
+    keys: list
+        The four keys the sample holds.
+    """
+    for first, (keys, converter) in SPECTRAL_COORDINATES.items():
+        if first in parameters:
+            values = [parameters[key] for key in keys]
+            if converter is not None:
+                values = globals()[converter](*values)
+            return tuple(float(v) for v in values), keys
+    raise KeyError("no spectral decomposition parameters in the sample")
+
+
+def spectral_adiabatic_index_range(parameters):
+    """
+    The admissible range of the adiabatic index a sample asks for: the optional keys eos_spectral_gamma_minimum
+    and eos_spectral_gamma_maximum (fixed priors in a run), lalsimulation's 0.6 and 4.5 when absent.
+
+    Parameters
+    ----------
+    parameters: dict
+
+    Returns
+    -------
+    gamma_minimum, gamma_maximum: float
+    """
+    return (float(parameters.get('eos_spectral_gamma_minimum', SPECTRAL_GAMMA_MINIMUM)),
+            float(parameters.get('eos_spectral_gamma_maximum', SPECTRAL_GAMMA_MAXIMUM)))
+
+
+def spectral_central_pressure_sample(sample):
+    """
+    One sample of the spectral decomposition on the central-pressure path: the gammas from whichever
+    coordinates the sample holds, the central pressures from ns_central_pressure_ratio and
+    ns_central_pressure_scale, the stars from spectral_central_pressures_to_masses_and_lambdas, the
+    detector-frame masses from the sampled luminosity distance.
+
+    Parameters
+    ----------
+    sample: dict
+        Scalar values of the spectral coordinates, the optional adiabatic-index range keys,
+        ns_central_pressure_ratio, ns_central_pressure_scale and luminosity_distance.
+
+    Returns
+    -------
+    dict
+        mass_1_source, mass_2_source, lambda_1, lambda_2, eos_check, redshift, mass_1, mass_2
+    """
+    gammas, _ = spectral_parameters_to_gammas(sample)
+    gamma_minimum, gamma_maximum = spectral_adiabatic_index_range(sample)
+    log10_ns_cp_1, log10_ns_cp_2 = central_pressure_reparameterization_conversion(
+        sample['ns_central_pressure_ratio'], sample['ns_central_pressure_scale'])
+    mass_1_source, mass_2_source, lambda_1, lambda_2, eos_check = \
+        spectral_central_pressures_to_masses_and_lambdas(
+            *gammas, float(log10_ns_cp_1), float(log10_ns_cp_2), gamma_minimum, gamma_maximum)
+    redshift = float(luminosity_distance_to_redshift(sample['luminosity_distance']))
+    return dict(mass_1_source=mass_1_source, mass_2_source=mass_2_source, lambda_1=lambda_1, lambda_2=lambda_2,
+                eos_check=eos_check, redshift=redshift,
+                mass_1=mass_1_source * (1.0 + redshift), mass_2=mass_2_source * (1.0 + redshift))
+
+
 def spectral_params_to_lambda_1_lambda_2(gamma_0, gamma_1, gamma_2, gamma_3, mass_1_source, mass_2_source):
     '''
     Converts from the 4 spectral decomposition parameters and the source masses
@@ -1289,6 +1494,53 @@ def hybrid_params_to_family(
     return family
 
 
+def spectral_params_to_family(
+        gamma_0, gamma_1, gamma_2, gamma_3, fam_flag=2, causality_check=True,
+        gamma_minimum=SPECTRAL_GAMMA_MINIMUM, gamma_maximum=SPECTRAL_GAMMA_MAXIMUM):
+    """
+    Build the 4-parameter spectral decomposition EOS (Lindblom 2010, on the SLy crust)
+    and its neutron star family (TOV sequence with all stable branches).
+
+    This is the EOS-level half of the central-pressure sampling path: it is done once
+    per EOS, after which any number of stars can be evaluated on the family with
+    masses_and_lambdas_from_central_pressures.
+
+    Parameters
+    ----------
+    gamma_0, gamma_1, gamma_2, gamma_3: float
+        Spectral decomposition parameters (model space): the adiabatic index is
+        Gamma(x) = exp(sum_i gamma_i x^i) with x = ln(p / p_0).
+    fam_flag: int
+        Which interpolators the family builds (see lalsim_CreateSimNeutronStarFamily);
+        2 (pressure-indexed) is what the central-pressure functions need.
+    causality_check: bool
+        Reject the EOS when eos_is_causal_at_maximum_mass_star fails (the default of
+        the sampling path). With False the family is returned regardless, for callers
+        that apply the check themselves or want the family of an acausal EOS.
+    gamma_minimum, gamma_maximum: float
+        Admissible range of the adiabatic index over the whole table, tested with
+        spectral_adiabatic_index_check. The defaults are lalsimulation's own (0.6 and
+        4.5, SimNeutronStarEOS4ParamSDGammaCheck); a larger maximum admits EOSs as
+        stiff as the polytrope models allow.
+
+    Returns
+    -------
+    family: lalsim family object, or None
+        None when the adiabatic index leaves its range, when the EOS has no stable
+        branch, or when it fails the causality check.
+    """
+    if not spectral_adiabatic_index_check(gamma_0, gamma_1, gamma_2, gamma_3, gamma_minimum, gamma_maximum):
+        return None
+    try:
+        eos = lalsim_SimNeutronStarEOS4ParameterSpectralDecomposition(gamma_0, gamma_1, gamma_2, gamma_3)
+        family = lalsim_CreateSimNeutronStarFamily(eos, fam_flag=fam_flag)
+    except RuntimeError:  # lalsimulation cannot build the EOS, or it has no stable branch
+        return None
+    if causality_check and not eos_is_causal_at_maximum_mass_star(eos, family):
+        return None
+    return family
+
+
 def central_pressure_is_on_stable_branch(pressure_si, family):
     """
     Whether a central pressure (Pa) lies inside one of the stable branches of a family.
@@ -1452,6 +1704,60 @@ def hybrid_central_pressures_to_masses_and_lambdas(
     """
     family = hybrid_params_to_family(
         gamma_0, log10_eos_pressure_1_cgs, gamma_1, log10_eos_pressure_t_cgs, deps, cs2)
+    if family is None:
+        return (np.nan, np.nan, 0.0, 0.0, False)
+    return masses_and_lambdas_from_central_pressures(
+        log10_ns_central_pressure_1_si, log10_ns_central_pressure_2_si, family)
+
+
+@lru_cache(maxsize=1)
+def spectral_central_pressures_to_masses_and_lambdas(
+        gamma_0, gamma_1, gamma_2, gamma_3,
+        log10_ns_central_pressure_1_si, log10_ns_central_pressure_2_si,
+        gamma_minimum=SPECTRAL_GAMMA_MINIMUM, gamma_maximum=SPECTRAL_GAMMA_MAXIMUM):
+    """
+    Compute source-frame masses and tidal deformabilities from the four spectral
+    decomposition parameters and NS central pressures (pressure-based sampling pathway).
+
+    Uses a pressure-indexed NS family (fam_flag=2) so that each central pressure
+    maps uniquely to one stable branch, breaking the mass-radius degeneracy in
+    twin-star EOSs.
+
+    A sample is accepted when the adiabatic index stays within [gamma_minimum,
+    gamma_maximum] over the whole table (spectral_adiabatic_index_check), the EOS is
+    causal (speed of sound at most c inside the maximum-mass star,
+    eos_is_causal_at_maximum_mass_star) and both central pressures lie on a stable
+    branch of the family; no further cut is made on the derived masses or tidal
+    deformabilities. Rejected samples return eos_check = False with NaN masses and
+    zero tidal deformabilities. Central pressure 1 is the larger one, so
+    mass_1 >= mass_2 on a single branch; on a multi-branch EOS the star with the
+    larger central pressure can be the lighter one.
+
+    This is spectral_params_to_family followed by
+    masses_and_lambdas_from_central_pressures; code that evaluates many stars on
+    one EOS should call those two directly so the family is built once.
+
+    Parameters
+    ----------
+    gamma_0, gamma_1, gamma_2, gamma_3: float
+        Spectral decomposition parameters (model space, not the PCA coordinates).
+    log10_ns_central_pressure_1_si, log10_ns_central_pressure_2_si: float
+        NS central pressures in log10 Pa (SI).
+    gamma_minimum, gamma_maximum: float
+        Admissible range of the adiabatic index (lalsimulation's own check uses 0.6 and 4.5).
+
+    Returns
+    -------
+    mass_1_source, mass_2_source: float
+        Source-frame component masses in solar masses.
+    lambda_1, lambda_2: float
+        Tidal deformability parameters.
+    eos_check: bool
+        Whether the EOS and pressure combination is physically valid.
+
+    """
+    family = spectral_params_to_family(
+        gamma_0, gamma_1, gamma_2, gamma_3, gamma_minimum=gamma_minimum, gamma_maximum=gamma_maximum)
     if family is None:
         return (np.nan, np.nan, 0.0, 0.0, False)
     return masses_and_lambdas_from_central_pressures(
